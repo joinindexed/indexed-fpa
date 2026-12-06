@@ -18,7 +18,9 @@
 --      host (Railway). The key is under Supabase dashboard > Project Settings > API > service_role. Then restart the
 --      server. Without the key it falls back to the anon key it reads from index.html, and that key will no longer
 --      read or write forecast_data. Keep the service key secret: it bypasses every policy below.
---   3. In the Supabase dashboard, open the SQL Editor, paste this file and click Run. It is idempotent, so running it
+--   2b. The Indexed AR Agent (separate Railway project) reads forecast_data.ar_fcst and ar_send_state daily with the
+      anon key. Set its SUPABASE_ANON_KEY variable to the service-role key too (or it stops working), and redeploy.
+   3. In the Supabase dashboard, open the SQL Editor, paste this file and click Run. It is idempotent, so running it
 --      again is safe. It replaces any existing policies on forecast_data and comments.
 --   4. Sign in once with each role. Check that the portal loads, that an admin or accountant can save, that a viewer
 --      can't save, and that comments work.
@@ -26,6 +28,7 @@
 --   alter table public.forecast_data disable row level security;
 --   alter table public.comments disable row level security;
 --   grant all on public.forecast_data, public.comments to anon, authenticated;
+--   grant all on public.ar_send_state to anon; create policy "anon full access on ar_send_state" on public.ar_send_state for all to anon using (true) with check (true);
 -- If only the MCP stopped working, you don't need to roll back: set SUPABASE_SERVICE_KEY on its host and restart it.
 -- The new portal keeps working either way (it sends the signed-in user's token).
 
@@ -62,27 +65,41 @@ create policy "fpa: admin and accountant write" on public.forecast_data
   using ((select public.fpa_role()) in ('admin', 'accountant'))
   with check ((select public.fpa_role()) in ('admin', 'accountant'));
 
--- ── comments ──
-alter table public.comments enable row level security;
-revoke all on public.comments from anon;
-revoke update, delete, truncate on public.comments from authenticated;
-grant select, insert on public.comments to authenticated;
-grant update (resolved, resolved_by, resolved_at) on public.comments to authenticated; -- resolve/reopen only
-create policy "fpa: role holders read comments" on public.comments
+-- ── comments ── (only if the table exists: the live database has no comments table yet)
+do $$ begin
+  if to_regclass('public.comments') is not null then
+    execute $q$alter table public.comments enable row level security$q$;
+    execute $q$revoke all on public.comments from anon$q$;
+    execute $q$revoke update, delete, truncate on public.comments from authenticated$q$;
+    execute $q$grant select, insert on public.comments to authenticated$q$;
+    execute $q$grant update (resolved, resolved_by, resolved_at) on public.comments to authenticated$q$;
+    execute $q$create policy "fpa: role holders read comments" on public.comments
   for select to authenticated
-  using ((select public.fpa_role()) is not null);
-create policy "fpa: role holders add their own comments" on public.comments
+  using ((select public.fpa_role()) is not null)$q$;
+    execute $q$create policy "fpa: role holders add their own comments" on public.comments
   for insert to authenticated
   with check ((select public.fpa_role()) is not null
-              and lower(author_email) = lower(coalesce(auth.jwt() ->> 'email', '')));
--- Resolve/reopen: your own comments, or any comment if you are an admin or accountant. Accountants are included
--- because today they resolve the threads they answer. To limit this to admins, remove 'accountant' below.
-create policy "fpa: author, admin or accountant resolve" on public.comments
+              and lower(author_email) = lower(coalesce(auth.jwt() ->> 'email', '')))$q$;
+    execute $q$create policy "fpa: author, admin or accountant resolve" on public.comments
   for update to authenticated
   using ((select public.fpa_role()) is not null
          and (lower(author_email) = lower(coalesce(auth.jwt() ->> 'email', ''))
               or (select public.fpa_role()) in ('admin', 'accountant')))
-  with check ((select public.fpa_role()) is not null);
+  with check ((select public.fpa_role()) is not null)$q$;
+  end if;
+end $$;
+
+-- ── ar_send_state (used by the Indexed AR Agent on Railway) ──
+-- Only the service key may touch it. The AR Agent must be switched to the service-role key BEFORE this runs.
+do $$ declare p record; begin
+  if to_regclass('public.ar_send_state') is not null then
+    for p in select policyname from pg_policies where schemaname = 'public' and tablename = 'ar_send_state' loop
+      execute format('drop policy %I on public.ar_send_state', p.policyname);
+    end loop;
+    execute 'alter table public.ar_send_state enable row level security';
+    execute 'revoke all on public.ar_send_state from anon, authenticated';
+  end if;
+end $$;
 
 -- ── user_roles ──
 -- Without this, any signed-in user, and the anon key if it still has its default grants, could add a row that
